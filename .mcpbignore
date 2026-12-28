@@ -12,6 +12,7 @@ test_gpcm_kr.py
 test_gpcm_kr_quality.py
 test_gpcm_mcp.py
 test_gpcm_global.py
+test_gpcm_currency.py
 test_gpcm_mcp_global.py
 README.md
 _먼저읽어보세요.md
