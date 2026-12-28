@@ -483,6 +483,49 @@ def _empty_gpcm(company_name, ticker, currency, exchange, market_idx, base_date_
     }
 
 
+# 야후가 보조단위로 주는 주가 통화 → (본 통화, 나눌 값). 예: 런던 펜스 GBp, 요하네스버그 센트 ZAc
+MINOR_CURRENCY = {'GBp': ('GBP', 100.0), 'GBX': ('GBP', 100.0),
+                  'ZAc': ('ZAR', 100.0), 'ZAX': ('ZAR', 100.0),
+                  'ILA': ('ILS', 100.0), 'ILa': ('ILS', 100.0)}
+
+
+def _split_minor(currency):
+    """주가 통화 표기를 (본 통화, 나눌 값)으로. 보조단위가 아니면 나눌 값은 1."""
+    cur = str(currency or '').strip()
+    if cur in MINOR_CURRENCY:
+        return MINOR_CURRENCY[cur]
+    return cur.upper(), 1.0
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_fx_series(from_cur, to_cur, start_str, end_str):
+    """1 from_cur 당 to_cur 의 일별 환율(야후). 받지 못하면 None."""
+    for sym, inverse in ((f'{from_cur}{to_cur}=X', False), (f'{to_cur}{from_cur}=X', True)):
+        try:
+            s = _to_price_series(yf.Ticker(sym).history(start=start_str, end=end_str, auto_adjust=False))
+            if s is None:
+                continue
+            s = s.dropna()
+            s = s[s > 0]
+            if s.empty:
+                continue
+            if getattr(s.index, 'tz', None) is not None:
+                s.index = s.index.tz_localize(None)
+            return 1.0 / s if inverse else s
+        except Exception:
+            continue
+    return None
+
+
+def _price_to_fin_factor(px_cur, fin_cur, fx_series, target_dt):
+    """주가(야후 표기 통화)에 곱해 재무제표 통화로 바꾸는 값. 환율이 없으면 None."""
+    major, div = _split_minor(px_cur)
+    if major == fin_cur:
+        return 1.0 / div
+    rate, _ = _price_on_or_before(fx_series, target_dt)
+    return rate / div if rate else None
+
+
 def _price_on_or_before(price_series, target_dt, max_lookback_days=10):
     """target_dt 이전(포함) 가장 가까운 종가와 그 날짜를 반환."""
     if price_series is None or price_series.empty:
@@ -527,7 +570,11 @@ def fetch_ticker_bundle(ticker, base_period_str, lookback, force_annual, include
         stock = yf.Ticker(ticker)
         info = stock.info or {}
         company_name = info.get('longName') or info.get('shortName') or ticker
-        currency = info.get('currency', 'USD')
+        # 주가 통화와 재무제표 통화는 다를 수 있다(예: 런던 상장 IWG — 주가 펜스, 재무제표 달러).
+        # 시트 금액은 모두 재무제표 통화로 두고, 주가만 그 통화로 바꿔 시가총액을 낸다.
+        px_currency = info.get('currency') or info.get('financialCurrency') or 'USD'
+        fin_raw = info.get('financialCurrency')
+        currency = _split_minor(fin_raw or px_currency)[0]
         exchange, market_idx = get_market_index(ticker, beta_basis)
 
         bundle.update({'company': company_name, 'currency': currency,
@@ -564,6 +611,21 @@ def fetch_ticker_bundle(ticker, base_period_str, lookback, force_annual, include
                 hist_adj.index = hist_adj.index.tz_localize(None)
         except Exception:
             hist_adj = None
+
+        fx_series = None
+        px_major, px_div = _split_minor(px_currency)
+        if not fin_raw:
+            add_flag(SEV_WARN, '-', '통화',
+                     f'재무제표 통화를 받지 못함 → 주가 통화({currency})와 같다고 보고 계산. 공시로 확인 필요')
+        if px_major != currency:
+            fx_series = fetch_fx_series(px_major, currency, px_start, px_end)
+            add_flag(SEV_WARN, '-', '통화',
+                     f'주가 통화({px_currency})와 재무제표 통화({currency})가 다름 → 주가와 같은 날짜의 환율로 주가를 '
+                     f'{currency}로 환산해 시가총액 계산(Market_Cap 시트 Quote·FX 열). '
+                     f'주식예탁증서면 증서 1주당 원주 비율을 따로 확인')
+        elif px_div != 1:
+            add_flag(SEV_INFO, '-', '통화',
+                     f'주가가 보조단위({px_currency}) → {px_div:.0f}로 나눠 {currency}로 계산')
 
         if hist_raw is None or hist_raw.empty:
             add_flag(SEV_WARN, '-', '주가', '기준일 주가 조회 실패 → 시가총액이 0으로 계산됨')
@@ -648,7 +710,20 @@ def fetch_ticker_bundle(ticker, base_period_str, lookback, force_annual, include
             # ---------------------------------------------------------
             # [2] 시가총액: 해당 결산일 시점의 실제 주가 사용
             # ---------------------------------------------------------
-            close, p_date = _price_on_or_before(hist_raw, f_dt_obj)
+            quote_close, p_date = _price_on_or_before(hist_raw, f_dt_obj)
+            # 환율은 주가와 같은 날짜로 맞춘다(기준일이 휴장이면 직전 거래일)
+            fx = _price_to_fin_factor(px_currency, currency, fx_series,
+                                      f_dt_obj if p_date == '-' else pd.Timestamp(p_date))
+            if fx is None and label == 'Y':
+                # 시가총액 0으로 두면 부채비중이 100%가 되어 피어 평균을 왜곡한다 → 회사를 뺀다
+                bundle['error'] = f'기준일 {px_major}/{currency} 환율을 받지 못했습니다'
+                add_flag(SEV_ERROR, label, '통화',
+                         f'기준일 {px_major}/{currency} 환율 조회 실패 → 이 회사는 분석에서 제외됨')
+                return bundle
+            if fx is None:
+                add_flag(SEV_ERROR, label, '통화',
+                         f'{px_major}/{currency} 환율 조회 실패 → 이 연도 시가총액을 0으로 둠(배수 사용 불가)')
+            close = quote_close * (fx or 0.0)
             gpcm['Close'] = close
             gpcm['Market_Cap_M'] = (close * gpcm['Shares'] / 1e6) if gpcm['Shares'] else 0.0
             # 우선주 장부금액을 자기자본가치에 가산 (실무 관행)
@@ -661,6 +736,7 @@ def fetch_ticker_bundle(ticker, base_period_str, lookback, force_annual, include
                 'Preferred_M': round(gpcm['Preferred'], 1),
                 'Market_Cap_M': round(gpcm['Market_Cap_M'], 1),
                 'Equity_Value_M': round(gpcm['Equity_Value_M'], 1),
+                'Quote_Close': quote_close, 'Quote_Currency': px_currency, 'FX': fx,
             })
 
             # ---------------------------------------------------------
@@ -963,6 +1039,21 @@ def _collect_recent(bundle, stock, info, q_is, q_bs, company_name, ticker,
         except Exception:
             close_r, p_date_r = 0.0, '-'
 
+        quote_close_r = close_r
+        px_currency = info.get('currency') or currency
+        px_major = _split_minor(px_currency)[0]
+        now = datetime.now()
+        fx_r = _price_to_fin_factor(
+            px_currency, currency,
+            None if px_major == currency else fetch_fx_series(
+                px_major, currency, (now - timedelta(days=20)).strftime('%Y-%m-%d'),
+                (now + timedelta(days=1)).strftime('%Y-%m-%d')),
+            now)
+        if fx_r is None:
+            add_flag(SEV_ERROR, 'Recent', '통화',
+                     f'{px_major}/{currency} 환율 조회 실패 → 시가총액을 0으로 둠')
+        close_r = quote_close_r * (fx_r or 0.0)
+
         gpcm_r['Close'] = close_r
         gpcm_r['Market_Cap_M'] = (close_r * gpcm_r['Shares'] / 1e6) if gpcm_r['Shares'] else 0.0
         gpcm_r['Equity_Value_M'] = gpcm_r['Market_Cap_M'] + gpcm_r['Preferred']
@@ -973,6 +1064,7 @@ def _collect_recent(bundle, stock, info, q_is, q_bs, company_name, ticker,
             'Preferred_M': round(gpcm_r['Preferred'], 1),
             'Market_Cap_M': round(gpcm_r['Market_Cap_M'], 1),
             'Equity_Value_M': round(gpcm_r['Equity_Value_M'], 1),
+            'Quote_Close': quote_close_r, 'Quote_Currency': px_currency, 'FX': fx_r,
         })
 
         recent_pl_data = q_is[recent_f_dt]
@@ -1540,9 +1632,9 @@ def create_excel(all_period_data, raw_bs_rows, raw_pl_rows, market_rows, price_a
     if market_rows:
         df_mkt = pd.DataFrame(market_rows)
         # 열 순서 변경 시 GPCM 시트의 SUMIFS 참조(MC_COL)도 함께 수정할 것
-        cols = [('Company','Company',18),('Ticker','Ticker',10), ('Base_Date','Base Date',12),('Price_Date','Price Date',12), ('Currency','Curr',6),('Close','Close Price',14), ('Shares','Shares (Ord.)',18),('Label','Label',10), ('Market_Cap_M','Mkt Cap (M)',20), ('Preferred_M','Preferred (M)',16), ('Equity_Value_M','Equity Value (M)',20)]
+        cols = [('Company','Company',18),('Ticker','Ticker',10), ('Base_Date','Base Date',12),('Price_Date','Price Date',12), ('Currency','Curr',6),('Close','Close Price',14), ('Shares','Shares (Ord.)',18),('Label','Label',10), ('Market_Cap_M','Mkt Cap (M)',20), ('Preferred_M','Preferred (M)',16), ('Equity_Value_M','Equity Value (M)',20), ('Quote_Close','Quote Price',14), ('Quote_Currency','Quote Curr',10), ('FX','FX (→ Curr)',14)]
         ws_mc.merge_cells(start_row=1,start_column=1,end_row=1,end_column=len(cols)); sc(ws_mc.cell(1,1,'Market Capitalization'),fo=fT)
-        ws_mc.merge_cells(start_row=2,start_column=1,end_row=2,end_column=len(cols)); sc(ws_mc.cell(2,1,'Mkt Cap = Ordinary Shares Number (자기주식 차감) × Close Price (auto_adjust=False) | Equity Value = Mkt Cap + 우선주 장부금액'), fo=fS)
+        ws_mc.merge_cells(start_row=2,start_column=1,end_row=2,end_column=len(cols)); sc(ws_mc.cell(2,1,'Mkt Cap = Ordinary Shares Number (자기주식 차감) × Close Price (auto_adjust=False) | Close Price = Quote Price × FX (재무제표 통화 기준) | Equity Value = Mkt Cap + 우선주 장부금액'), fo=fS)
         r=4
         for i,(col,disp,w) in enumerate(cols): ws_mc.column_dimensions[get_column_letter(i+1)].width=w; sc(ws_mc.cell(r,i+1,disp),fo=fH,fi=pH,al=aC,bd=BD)
         mc_hdr=r; r+=1
@@ -1550,9 +1642,9 @@ def create_excel(all_period_data, raw_bs_rows, raw_pl_rows, market_rows, price_a
             ev=(r%2==0)
             for i,(col,_,_) in enumerate(cols):
                 c=ws_mc.cell(r,i+1); v=rd.get(col, '')
-                if isinstance(v,(float,np.floating)): c.value=round(v,2) if pd.notna(v) else None
+                if isinstance(v,(float,np.floating)): c.value=(round(v,8) if col=='FX' else round(v,4 if col=='Close' else 2)) if pd.notna(v) else None
                 else: c.value=v
-                nf=NF_PRC if col=='Close' else (NF_INT if col=='Shares' else (NF_M1 if col in ('Market_Cap_M','Preferred_M','Equity_Value_M') else None))
+                nf='0.000000' if col=='FX' else NF_PRC if col in ('Close','Quote_Close') else (NF_INT if col=='Shares' else (NF_M1 if col in ('Market_Cap_M','Preferred_M','Equity_Value_M') else None))
                 sc(c,fo=fA,fi=pST if ev else pW,al=aR if nf else aL,bd=BD,nf=nf)
             r+=1
         ws_mc.auto_filter.ref=f"A{mc_hdr}:{get_column_letter(len(cols))}{r-1}"; ws_mc.freeze_panes=f'A{mc_hdr+1}'
@@ -1741,7 +1833,7 @@ def create_excel(all_period_data, raw_bs_rows, raw_pl_rows, market_rows, price_a
     TOTAL_COLS = len(gpcm_col_defs)
 
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=TOTAL_COLS); sc(ws.cell(1,1,'GPCM Valuation Summary with Beta Analysis'), fo=fT)
-    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=TOTAL_COLS); sc(ws.cell(2,1,f'Base: {base_period_str} | Unit: Millions (local currency) | EV = Equity Value + IBD − Cash + NCI − NOA | Equity Value = Mkt Cap + 우선주 장부금액'), fo=fS)
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=TOTAL_COLS); sc(ws.cell(2,1,f'Base: {base_period_str} | Unit: Millions (reporting currency) | EV = Equity Value + IBD − Cash + NCI − NOA | Equity Value = Mkt Cap + 우선주 장부금액'), fo=fS)
 
     # 섹션 머리행
     r = 3
@@ -1925,9 +2017,11 @@ def create_excel(all_period_data, raw_bs_rows, raw_pl_rows, market_rows, price_a
     r+=2
     notes = [
         '[ Valuation Methodology Notes ]',
-        f'• Base Date: {base_period_str} | Unit: Millions (local currency)',
+        f'• Base Date: {base_period_str} | Unit: Millions (reporting currency)',
         '• Equity Value = Market Cap + 우선주 장부금액  (우선주는 자기자본에 가산하는 실무 관행 적용)',
         '• Market Cap = Ordinary Shares Number × Close Price (auto_adjust=False, 보통주 기준)',
+        '    → 주가 통화와 재무제표 통화가 다르면 주가와 같은 날짜의 환율로 주가를 재무제표 통화로 환산 (펜스 등 보조단위 포함)',
+        '    → 베타는 상장 시장 통화의 주가와 지수로 계산 (환산하지 않음)',
         '• EV = Equity Value + IBD − Cash + NCI − NOA',
         '• Cash includes: Cash & Cash Equivalents + Other Short-Term Investments',
         '• NOA(Option): 기본적으로 EV에서 차감하지 않음 (EV Tag가 "NOA(Option)"이면 GPCM의 NOA 열에 집계되지 않음)',
@@ -2625,7 +2719,7 @@ def export_historical_excel_global_v2(all_period_data, raw_bs_rows, raw_pl_rows,
     ws_summ['A1'] = f"Historical Financial Summary - yfinance Base (Label: Y, Y-1...)"
     sc(ws_summ['A1'], fo=fT)
     ws_summ.merge_cells('A2:AA2')
-    ws_summ['A2'] = "Base on dynamic BS/PL Sheets per period | Unit: Millions (local currency)"
+    ws_summ['A2'] = "Base on dynamic BS/PL Sheets per period | Unit: Millions (reporting currency)"
     sc(ws_summ['A2'], fo=fS)
     
     # ... (metrics definition remains same)
@@ -2810,7 +2904,7 @@ def export_historical_excel_global_v2(all_period_data, raw_bs_rows, raw_pl_rows,
     ws_mc.sheet_properties.tabColor = COLOR_DARK_BLUE
     if market_rows:
         df_mkt = pd.DataFrame(market_rows)
-        cols = [('Company','Company',18),('Ticker','Ticker',10), ('Base_Date','Base Date',12),('Price_Date','Price Date',12), ('Currency','Curr',6),('Close','Close Price',14), ('Shares','Shares (Ord.)',18),('Label','Label',10),('Market_Cap_M','Mkt Cap (M)',20),('Preferred_M','Preferred (M)',16),('Equity_Value_M','Equity Value (M)',20)]
+        cols = [('Company','Company',18),('Ticker','Ticker',10), ('Base_Date','Base Date',12),('Price_Date','Price Date',12), ('Currency','Curr',6),('Close','Close Price',14), ('Shares','Shares (Ord.)',18),('Label','Label',10),('Market_Cap_M','Mkt Cap (M)',20),('Preferred_M','Preferred (M)',16),('Equity_Value_M','Equity Value (M)',20), ('Quote_Close','Quote Price',14), ('Quote_Currency','Quote Curr',10), ('FX','FX (→ Curr)',14)]
         ws_mc.merge_cells(start_row=1,start_column=1,end_row=1,end_column=len(cols)); sc(ws_mc.cell(1,1,'Market Capitalization'),fo=fT)
         r_idx=4
         for i,(col,disp,w) in enumerate(cols): ws_mc.column_dimensions[get_column_letter(i+1)].width=w; sc(ws_mc.cell(r_idx,i+1,disp),fo=fH,fi=pH,al=aC,bd=BD)
@@ -2819,9 +2913,9 @@ def export_historical_excel_global_v2(all_period_data, raw_bs_rows, raw_pl_rows,
             ev=(r_idx%2==0)
             for i,(col,_,_) in enumerate(cols):
                 c_cell=ws_mc.cell(r_idx,i+1); v=rd.get(col, '')
-                if isinstance(v,(float,np.floating)): c_cell.value=round(v,2) if pd.notna(v) else None
+                if isinstance(v,(float,np.floating)): c_cell.value=(round(v,8) if col=='FX' else round(v,4 if col=='Close' else 2)) if pd.notna(v) else None
                 else: c_cell.value=v
-                nf=NF_PRC if col=='Close' else (NF_INT if col=='Shares' else (NF_M1 if col in ('Market_Cap_M','Preferred_M','Equity_Value_M') else None))
+                nf='0.000000' if col=='FX' else NF_PRC if col in ('Close','Quote_Close') else (NF_INT if col=='Shares' else (NF_M1 if col in ('Market_Cap_M','Preferred_M','Equity_Value_M') else None))
                 sc(c_cell,fo=fA,fi=pST if ev else pW,al=aR if nf else aL,bd=BD,nf=nf)
             r_idx+=1
         ws_mc.auto_filter.ref=f"A{hdr}:{get_column_letter(len(cols))}{r_idx-1}"; ws_mc.freeze_panes=f'A{hdr+1}'
